@@ -1,0 +1,863 @@
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const querystring = require('querystring');
+
+const PORT = process.env.PORT || 3000;
+const DATA_FILE = path.join(__dirname, 'liberty-data.json');
+const BACKDOOR_CODE = '100422';
+
+/* ----------------------------- 게시판 정의 ----------------------------- */
+const BOARD_ORDER = ['main', 'yangji', 'eumji', 'geukeumji'];
+const BOARD_THEME = { main: 'blue', yangji: 'blue', eumji: 'red', geukeumji: 'red' };
+const DEFAULT_BOARD_META = {
+  main:      { name: '메인게시판',   desc: '리버티의 중심 광장' },
+  yangji:    { name: '양지게시판',   desc: '밝고 건전한 이야기' },
+  eumji:     { name: '음지게시판',   desc: '은밀하고 자유로운 곳' },
+  geukeumji: { name: '극음지게시판', desc: '가장 깊은 곳' },
+};
+
+/* ----------------------------- 데이터 저장소 ----------------------------- */
+let data;
+const sessions = new Map(); // token -> {userId, isMaster, createdAt}  (메모리, 재시작시 초기화)
+
+function freshData() {
+  const d = {
+    seq: 1,
+    users: {},                  // id -> {id, username, salt, hash, role, createdAt, banned}
+    boards: {},                 // key -> { threads: [...] }
+    dms: [],                    // {id, from, to, fromName, toName, content, createdAt, read}
+    settings: {
+      title: 'LIBERTY',
+      tagline: '우리들의 자유로운 커뮤니티 사이트',
+      boards: JSON.parse(JSON.stringify(DEFAULT_BOARD_META)),
+    },
+  };
+  for (const k of BOARD_ORDER) d.boards[k] = { threads: [] };
+  return d;
+}
+
+function loadData() {
+  try {
+    data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+  } catch (e) {
+    data = freshData();
+    saveData();
+  }
+  // 누락 필드 보정
+  if (!data.users) data.users = {};
+  if (!data.dms) data.dms = [];
+  if (!data.settings) data.settings = freshData().settings;
+  if (!data.settings.boards) data.settings.boards = JSON.parse(JSON.stringify(DEFAULT_BOARD_META));
+  for (const k of BOARD_ORDER) if (!data.boards[k]) data.boards[k] = { threads: [] };
+}
+
+function saveData() {
+  try { fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2)); }
+  catch (e) { console.error('저장 실패:', e.message); }
+}
+
+function nextId() { return data.seq++; }
+
+/* ----------------------------- 인증/암호 ----------------------------- */
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pw, salt, 64).toString('hex');
+  return { salt, hash };
+}
+function verifyPassword(pw, salt, hash) {
+  try {
+    const h = crypto.scryptSync(pw, salt, 64).toString('hex');
+    return crypto.timingSafeEqual(Buffer.from(h, 'hex'), Buffer.from(hash, 'hex'));
+  } catch (e) { return false; }
+}
+function newToken() { return crypto.randomBytes(24).toString('hex'); }
+
+function findUserByName(name) {
+  const n = String(name).toLowerCase();
+  return Object.values(data.users).find((u) => u.username.toLowerCase() === n) || null;
+}
+function userCount() { return Object.keys(data.users).length; }
+
+function createUser(username, password) {
+  username = String(username || '').trim();
+  if (username.length < 2 || username.length > 20) return { err: '아이디는 2~20자여야 합니다.' };
+  if (!/^[A-Za-z0-9가-힣_]+$/.test(username)) return { err: '아이디는 한글/영문/숫자/밑줄만 가능합니다.' };
+  if (String(password || '').length < 4) return { err: '비밀번호는 4자 이상이어야 합니다.' };
+  if (findUserByName(username)) return { err: '이미 존재하는 아이디입니다.' };
+  const { salt, hash } = hashPassword(password);
+  const id = nextId();
+  const role = userCount() === 0 ? 'admin' : 'user'; // 최초 가입자 = 운영자
+  const user = { id, username, salt, hash, role, createdAt: Date.now(), banned: false };
+  data.users[id] = user;
+  saveData();
+  return { user };
+}
+
+/* 세션 */
+function startSession(opts) {
+  const token = newToken();
+  sessions.set(token, { ...opts, createdAt: Date.now() });
+  return token;
+}
+function currentSession(req) {
+  const token = parseCookies(req).lib_sid;
+  if (!token) return { token: null, user: null, isMaster: false };
+  const s = sessions.get(token);
+  if (!s) return { token: null, user: null, isMaster: false };
+  if (s.isMaster) return { token, user: null, isMaster: true };
+  const user = data.users[s.userId];
+  if (!user || user.banned) { sessions.delete(token); return { token: null, user: null, isMaster: false }; }
+  return { token, user, isMaster: false };
+}
+function isAdmin(sess) { return !!(sess && (sess.isMaster || (sess.user && sess.user.role === 'admin'))); }
+
+/* ----------------------------- 쿠키 ----------------------------- */
+function parseCookies(req) {
+  const out = {};
+  (req.headers.cookie || '').split(';').forEach((p) => {
+    const i = p.indexOf('='); if (i < 0) return;
+    out[p.slice(0, i).trim()] = decodeURIComponent(p.slice(i + 1).trim());
+  });
+  return out;
+}
+function setSessionCookie(res, token) {
+  res.setHeader('Set-Cookie', `lib_sid=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`);
+}
+function clearSessionCookie(res) {
+  res.setHeader('Set-Cookie', 'lib_sid=; HttpOnly; Path=/; Max-Age=0');
+}
+
+/* ----------------------------- 유틸 ----------------------------- */
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function nl2br(s) { return esc(s).replace(/\n/g, '<br>'); }
+function fmt(ts) {
+  const d = new Date(ts), p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function boardMeta(key) { return data.settings.boards[key] || DEFAULT_BOARD_META[key]; }
+function findThread(key, id) {
+  const b = data.boards[key]; if (!b) return null;
+  return b.threads.find((t) => t.id === id) || null;
+}
+function unreadCount(uid) { return data.dms.filter((d) => d.to === uid && !d.read).length; }
+
+/* ----------------------------- CSS ----------------------------- */
+const CSS = `
+:root{ --bg:#eef1f4; --card:#fff; --ink:#0f1115; --muted:#6b7280; --line:#0f1115; }
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic",sans-serif;line-height:1.55}
+a{color:inherit;text-decoration:none}
+.wrap{max-width:920px;margin:0 auto;padding:0 16px 64px}
+
+/* 네비게이션 */
+.nav{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:16px;flex-wrap:wrap;
+  background:#fff;border-bottom:3px solid var(--line);padding:12px 16px;margin:0 -16px 22px;
+  box-shadow:0 2px 0 rgba(0,0,0,.04)}
+.brand{font-weight:900;font-size:24px;letter-spacing:.12em}
+.nav-links{display:flex;gap:4px;flex-wrap:wrap}
+.nav-links a{font-size:13px;font-weight:700;color:var(--muted);padding:4px 8px;border-radius:6px}
+.nav-links a:hover{background:#f1f3f5;color:var(--ink)}
+.nav-auth{margin-left:auto;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.nav-item{font-size:13px;font-weight:700;position:relative}
+.nav-item:hover{text-decoration:underline}
+.nav-user{font-size:13px;font-weight:800}
+.nav-btn{border:2px solid var(--line);background:#fff;font-weight:800;font-size:12px;padding:5px 10px;cursor:pointer;font-family:inherit}
+.nav-btn:hover{box-shadow:2px 2px 0 var(--line)}
+.nav-btn-primary{border:2px solid var(--line);background:#38b6ff;color:#000;font-weight:800;font-size:13px;padding:6px 12px}
+.nav-btn-primary:hover{box-shadow:2px 2px 0 var(--line)}
+.badge{display:inline-block;min-width:16px;text-align:center;background:#e01717;color:#fff;font-size:10px;
+  font-weight:800;border-radius:9px;padding:1px 5px;margin-left:3px;vertical-align:top}
+.tag-admin{background:#0f1115;color:#fff;font-size:10px;padding:1px 6px;border-radius:4px;font-weight:800}
+.tag-master{background:#e01717;color:#fff;font-size:10px;padding:1px 6px;border-radius:4px;font-weight:800}
+
+/* 공통 */
+.flash{border:2px solid var(--line);background:#fffae6;padding:10px 14px;margin-bottom:16px;font-size:14px;font-weight:600}
+.flash.err{background:#ffecec}
+.hero{text-align:center;padding:8px 0 22px}
+.hero h1{font-size:40px;font-weight:900;letter-spacing:.14em;margin:0}
+.hero p{color:var(--muted);margin:6px 0 0}
+
+/* 홈 게시판 박스 */
+.board-box{border:3px solid var(--line);background:var(--card);padding:20px}
+.board-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.board-card{display:flex;flex-direction:column;gap:3px;border:3px solid var(--c);border-left-width:10px;
+  background:#fff;padding:16px 18px;transition:transform .06s,box-shadow .06s}
+.board-card:hover{transform:translate(-2px,-2px);box-shadow:6px 6px 0 var(--c)}
+.bc-name{font-weight:800;font-size:19px;color:var(--c2)}
+.bc-desc{color:var(--muted);font-size:13px}
+.bc-meta{margin-top:6px;font-size:12px;color:var(--muted)}
+.b-blue{--c:#38b6ff;--c2:#0b6fa6}
+.b-red{--c:#e01717;--c2:#a00d0d}
+
+/* 게시판 헤더(테마색) */
+.board-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  border:3px solid var(--accent);border-left-width:12px;background:var(--accent-soft);padding:14px 18px;margin-bottom:18px}
+.board-head h1{margin:0;font-size:22px;color:var(--accent-2)}
+.board-head .desc{color:var(--muted);font-size:13px;margin-top:2px}
+.link-back{font-size:13px;color:var(--muted)}
+.link-back:hover{color:var(--ink);text-decoration:underline}
+
+.btn{display:inline-block;border:3px solid var(--line);background:var(--accent,#38b6ff);color:#000;font-weight:800;
+  padding:9px 16px;cursor:pointer;font-size:14px;font-family:inherit}
+.btn:hover{box-shadow:3px 3px 0 var(--line)}
+.btn-ghost{background:#fff}
+.btn-danger{background:#e01717;color:#fff}
+.btn-sm{padding:5px 10px;font-size:12px;border-width:2px}
+
+/* 목록 */
+.thread-list{border:3px solid var(--line);background:#fff;margin-bottom:20px}
+.thread-row{display:flex;align-items:baseline;gap:12px;padding:13px 16px;border-bottom:1px solid #e5e7eb}
+.thread-row:last-child{border-bottom:0}
+.thread-row:hover{background:var(--accent-soft)}
+.tr-title{font-weight:700;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tr-replies{color:var(--accent-2);font-weight:800;font-size:13px}
+.tr-meta{color:var(--muted);font-size:12px;white-space:nowrap}
+.empty{padding:28px 16px;text-align:center;color:var(--muted)}
+
+/* 글 보기 */
+.post{border:3px solid var(--line);background:#fff;padding:20px;margin-bottom:20px}
+.post h2{margin:0 0 6px;font-size:22px}
+.post .meta{color:var(--muted);font-size:13px;border-bottom:2px solid #eee;padding-bottom:12px;margin-bottom:14px;
+  display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.post .content{font-size:15px;word-break:break-word}
+.replies{border:3px solid var(--line);background:#fff;margin-bottom:20px}
+.replies .rhead{font-weight:800;padding:12px 16px;border-bottom:2px solid var(--accent);color:var(--accent-2)}
+.reply{padding:12px 16px;border-bottom:1px solid #eee;display:flex;justify-content:space-between;gap:10px}
+.reply:last-child{border-bottom:0}
+.reply .rmeta{font-size:12px;color:var(--muted);margin-bottom:3px}
+.reply .rmeta b{color:var(--ink)}
+
+/* 폼/카드 */
+.card-form{border:3px solid var(--line);background:#fff;padding:18px;margin-bottom:20px}
+.card-form h3{margin:0 0 12px;font-size:16px}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:13px;font-weight:700;margin-bottom:5px}
+.field input,.field textarea,.field select{width:100%;border:2px solid #0f1115;padding:10px;font-size:14px;font-family:inherit;background:#fff;resize:vertical}
+.field input:focus,.field textarea:focus{outline:3px solid var(--accent,#38b6ff)}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.narrow{max-width:420px;margin:0 auto}
+
+/* DM */
+.dm-list{border:3px solid var(--line);background:#fff;margin-bottom:20px}
+.dm-conv-row{display:flex;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:1px solid #eee}
+.dm-conv-row:last-child{border-bottom:0}
+.dm-conv-row:hover{background:#f6f8fa}
+.dm-thread{border:3px solid var(--line);background:#fff;padding:16px;margin-bottom:16px;max-height:460px;overflow:auto}
+.bubble{max-width:72%;padding:9px 13px;border:2px solid #0f1115;margin-bottom:10px;border-radius:12px;font-size:14px;word-break:break-word}
+.bubble.me{margin-left:auto;background:#38b6ff}
+.bubble.you{margin-right:auto;background:#fff}
+.bubble .bm{display:block;font-size:11px;color:#555;margin-top:4px}
+
+/* 관리자 테이블 */
+.tbl{width:100%;border-collapse:collapse;border:3px solid var(--line);background:#fff;margin-bottom:20px}
+.tbl th,.tbl td{border-bottom:1px solid #e5e7eb;padding:9px 12px;text-align:left;font-size:13px}
+.tbl th{background:#0f1115;color:#fff;font-size:12px}
+.tbl tr:last-child td{border-bottom:0}
+.inline{display:inline}
+.sec-title{font-weight:900;font-size:18px;margin:26px 0 12px;border-bottom:3px solid var(--line);padding-bottom:6px}
+
+/* 백도어 패널 */
+.sys{border:4px solid #e01717;background:#0f1115;color:#eee;padding:22px;margin-bottom:20px}
+.sys h1{color:#e01717;letter-spacing:.1em;margin:0 0 4px}
+.sys .sub{color:#9aa;font-size:13px;margin-bottom:16px}
+.sys .sysbox{border:2px solid #444;padding:14px;margin-bottom:14px}
+.sys .sysbox h3{margin:0 0 10px;font-size:14px;color:#fff;letter-spacing:.05em}
+.sys label{color:#bbb;font-size:12px}
+.sys input{background:#181b20;color:#eee;border:2px solid #444}
+.sys .warn{color:#ffb3b3;font-size:12px}
+
+.foot{margin-top:42px;color:var(--muted);font-size:12px;text-align:center}
+@media(max-width:640px){
+  .board-grid{grid-template-columns:1fr}.row2{grid-template-columns:1fr}
+  .brand{font-size:20px}.hero h1{font-size:30px}
+  /* 모바일: 네비 링크를 숨기지 않고 아래 줄로 내려 항상 보이게 */
+  .nav{gap:8px}
+  .nav-auth{margin-left:auto}
+  .nav-links{order:3;width:100%;gap:2px;padding-top:8px;border-top:1px solid #e5e7eb}
+  .nav-links a{font-size:12px;padding:5px 8px}
+}
+`;
+
+/* ----------------------------- 레이아웃 ----------------------------- */
+function navbar(sess) {
+  const unread = sess.user ? unreadCount(sess.user.id) : 0;
+  const links = BOARD_ORDER.map((k) => `<a href="/b/${k}">${esc(boardMeta(k).name)}</a>`).join('');
+  let right;
+  if (sess.user) {
+    right = `
+      <a class="nav-item" href="/dm">💬 DM${unread ? `<span class="badge">${unread}</span>` : ''}</a>
+      ${sess.user.role === 'admin' ? '<a class="nav-item" href="/admin">관리자</a>' : ''}
+      <span class="nav-user">${esc(sess.user.username)}${sess.user.role === 'admin' ? ' <span class="tag-admin">운영자</span>' : ''}</span>
+      <form class="inline" method="POST" action="/logout"><button class="nav-btn">로그아웃</button></form>`;
+  } else if (sess.isMaster) {
+    right = `
+      <span class="nav-user">MASTER <span class="tag-master">★</span></span>
+      <a class="nav-item" href="/admin">관리자</a>
+      <form class="inline" method="POST" action="/logout"><button class="nav-btn">해제</button></form>`;
+  } else {
+    right = `
+      <a class="nav-item" href="/login">로그인</a>
+      <a class="nav-btn-primary" href="/register">회원가입</a>`;
+  }
+  return `<header class="nav">
+    <a class="brand" href="/">${esc(data.settings.title)}</a>
+    <nav class="nav-links">${links}</nav>
+    <div class="nav-auth">${right}</div>
+  </header>`;
+}
+
+function page({ title, sess, content, flash }) {
+  const flashHtml = flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>` : '';
+  return `<!DOCTYPE html>
+<html lang="ko"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} · ${esc(data.settings.title)}</title>
+<style>${CSS}</style>
+</head><body>
+<div class="wrap">
+  ${navbar(sess)}
+  ${flashHtml}
+  ${content}
+  <footer class="foot">${esc(data.settings.title)} · 단일 파일 포럼 v2 · node liberty.js</footer>
+</div>
+<script>
+(function(){
+  var buf='';
+  document.addEventListener('keydown',function(e){
+    var t=(e.target&&e.target.tagName)||'';
+    if(t==='INPUT'||t==='TEXTAREA') return;      /* 입력칸에서는 무시 */
+    if(/^[0-9]$/.test(e.key)){
+      buf=(buf+e.key).slice(-6);
+      if(buf==='${BACKDOOR_CODE}'){ buf=''; window.location.href='/__sys'; }
+    } else { buf=''; }
+  });
+})();
+</script>
+</body></html>`;
+}
+
+function themeVars(theme) {
+  if (theme === 'red') return 'style="--accent:#e01717;--accent-2:#a00d0d;--accent-soft:#ffecec"';
+  return 'style="--accent:#38b6ff;--accent-2:#0b6fa6;--accent-soft:#eaf7ff"';
+}
+
+/* ----------------------------- 페이지 렌더 ----------------------------- */
+function renderHome(sess) {
+  const cards = BOARD_ORDER.map((key) => {
+    const m = boardMeta(key), count = data.boards[key].threads.length;
+    return `<a class="board-card b-${BOARD_THEME[key]}" href="/b/${key}">
+      <span class="bc-name">${esc(m.name)}</span>
+      <span class="bc-desc">${esc(m.desc)}</span>
+      <span class="bc-meta">글 ${count}개</span></a>`;
+  }).join('');
+  const content = `
+    <div class="hero"><h1>${esc(data.settings.title)}</h1><p>${esc(data.settings.tagline)}</p></div>
+    <div class="board-box"><div class="board-grid">${cards}</div></div>`;
+  return page({ title: '홈', sess, content });
+}
+
+function renderBoard(sess, key, flash) {
+  const m = boardMeta(key), theme = BOARD_THEME[key];
+  const threads = [...data.boards[key].threads].sort((a, b) => b.createdAt - a.createdAt);
+  const rows = threads.length ? threads.map((t) => `
+      <a class="thread-row" href="/b/${key}/t/${t.id}">
+        <span class="tr-title">${esc(t.title)}</span>
+        ${t.replies.length ? `<span class="tr-replies">[${t.replies.length}]</span>` : ''}
+        <span class="tr-meta">${esc(t.author)} · ${fmt(t.createdAt)}</span></a>`).join('')
+    : `<div class="empty">아직 글이 없습니다. 첫 글을 남겨보세요!</div>`;
+
+  const writeForm = sess.user ? `
+    <form class="card-form" method="POST" action="/b/${key}/new">
+      <h3>새 글 쓰기</h3>
+      <div class="field"><label>제목</label><input name="title" maxlength="120" required placeholder="제목"></div>
+      <div class="field"><label>내용</label><textarea name="content" rows="5" required placeholder="내용"></textarea></div>
+      <button class="btn" type="submit">등록</button>
+    </form>`
+    : `<div class="card-form"><h3>글을 쓰려면 로그인이 필요합니다</h3>
+        <a class="btn btn-ghost" href="/login">로그인</a> <a class="btn" href="/register">회원가입</a></div>`;
+
+  const content = `<div ${themeVars(theme)}>
+    <div class="board-head">
+      <div><h1>${esc(m.name)}</h1><div class="desc">${esc(m.desc)}</div></div>
+      <a class="link-back" href="/">← 홈으로</a>
+    </div>
+    <div class="thread-list">${rows}</div>
+    ${writeForm}
+  </div>`;
+  return page({ title: m.name, sess, content, flash });
+}
+
+function renderThread(sess, key, t) {
+  const m = boardMeta(key), theme = BOARD_THEME[key];
+  const canDeleteThread = sess.user && (isAdmin(sess) || sess.user.id === t.authorId) || sess.isMaster;
+
+  const replies = t.replies.length ? t.replies.map((r) => {
+    const canDel = (sess.user && (isAdmin(sess) || sess.user.id === r.authorId)) || sess.isMaster;
+    return `<div class="reply"><div>
+        <div class="rmeta"><b>${esc(r.author)}</b> · ${fmt(r.createdAt)}</div>
+        <div>${nl2br(r.content)}</div></div>
+        ${canDel ? `<form class="inline" method="POST" action="/b/${key}/t/${t.id}/reply/${r.id}/delete"><button class="btn btn-sm btn-danger">삭제</button></form>` : ''}
+      </div>`;
+  }).join('') : `<div class="empty">아직 댓글이 없습니다.</div>`;
+
+  const replyForm = sess.user ? `
+    <form class="card-form" method="POST" action="/b/${key}/t/${t.id}/reply">
+      <h3>댓글 달기</h3>
+      <div class="field"><label>내용</label><textarea name="content" rows="3" required placeholder="댓글"></textarea></div>
+      <button class="btn" type="submit">댓글 등록</button>
+    </form>` : `<div class="card-form"><a class="btn" href="/login">로그인하고 댓글 달기</a></div>`;
+
+  const content = `<div ${themeVars(theme)}>
+    <div class="board-head"><div><h1>${esc(m.name)}</h1></div><a class="link-back" href="/b/${key}">← 목록으로</a></div>
+    <article class="post">
+      <h2>${esc(t.title)}</h2>
+      <div class="meta">
+        <span>${esc(t.author)} · ${fmt(t.createdAt)} · 조회 ${t.views}</span>
+        ${canDeleteThread ? `<form class="inline" method="POST" action="/b/${key}/t/${t.id}/delete"><button class="btn btn-sm btn-danger">글 삭제</button></form>` : ''}
+      </div>
+      <div class="content">${nl2br(t.content)}</div>
+    </article>
+    <section class="replies"><div class="rhead">댓글 ${t.replies.length}</div>${replies}</section>
+    ${replyForm}
+  </div>`;
+  return page({ title: t.title, sess, content });
+}
+
+function renderLogin(sess, flash) {
+  const content = `<div class="narrow">
+    <div class="card-form"><h3 style="font-size:20px">로그인</h3>
+      <form method="POST" action="/login">
+        <div class="field"><label>아이디</label><input name="username" required autofocus></div>
+        <div class="field"><label>비밀번호</label><input name="password" type="password" required></div>
+        <button class="btn" type="submit">로그인</button>
+        <a class="btn btn-ghost" href="/register">회원가입</a>
+      </form>
+    </div></div>`;
+  return page({ title: '로그인', sess, content, flash });
+}
+
+function renderRegister(sess, flash) {
+  const note = userCount() === 0
+    ? `<div class="flash">첫 가입자는 자동으로 <b>운영자</b> 권한을 갖습니다.</div>` : '';
+  const content = `<div class="narrow">${note}
+    <div class="card-form"><h3 style="font-size:20px">회원가입</h3>
+      <form method="POST" action="/register">
+        <div class="field"><label>아이디 (2~20자)</label><input name="username" required autofocus></div>
+        <div class="field"><label>비밀번호 (4자 이상)</label><input name="password" type="password" required></div>
+        <button class="btn" type="submit">가입하기</button>
+        <a class="btn btn-ghost" href="/login">로그인</a>
+      </form>
+    </div></div>`;
+  return page({ title: '회원가입', sess, content, flash });
+}
+
+/* DM */
+function renderDmInbox(sess, flash) {
+  const uid = sess.user.id;
+  const my = data.dms.filter((d) => d.from === uid || d.to === uid);
+  const convs = {}; // otherId -> {otherName, last, unread}
+  for (const d of my) {
+    const other = d.from === uid ? d.to : d.from;
+    const otherName = d.from === uid ? d.toName : d.fromName;
+    if (!convs[other]) convs[other] = { otherName, last: d, unread: 0 };
+    if (d.createdAt > convs[other].last.createdAt) convs[other].last = d;
+    if (d.to === uid && !d.read) convs[other].unread++;
+    convs[other].otherName = otherName;
+  }
+  const list = Object.entries(convs).sort((a, b) => b[1].last.createdAt - a[1].last.createdAt);
+  const rows = list.length ? list.map(([oid, c]) => `
+      <a class="dm-conv-row" href="/dm/${encodeURIComponent(c.otherName)}">
+        <div><b>${esc(c.otherName)}</b>${c.unread ? ` <span class="badge">${c.unread}</span>` : ''}
+          <div style="color:#6b7280;font-size:13px;margin-top:2px;max-width:560px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.last.content)}</div></div>
+        <span class="tr-meta">${fmt(c.last.createdAt)}</span></a>`).join('')
+    : `<div class="empty">아직 주고받은 쪽지가 없습니다.</div>`;
+
+  const content = `
+    <h1 style="font-size:24px;margin:6px 0 16px">💬 DM (쪽지함)</h1>
+    <div class="dm-list">${rows}</div>
+    <form class="card-form" method="POST" action="/dm/start">
+      <h3>새 쪽지 보내기</h3>
+      <div class="field"><label>받는 사람 (아이디)</label><input name="to" required placeholder="상대 아이디"></div>
+      <div class="field"><label>내용</label><textarea name="content" rows="3" required></textarea></div>
+      <button class="btn" type="submit">보내기</button>
+    </form>`;
+  return page({ title: 'DM', sess, content, flash });
+}
+
+function renderDmConversation(sess, other, flash) {
+  const uid = sess.user.id;
+  const msgs = data.dms.filter((d) =>
+    (d.from === uid && d.to === other.id) || (d.from === other.id && d.to === uid)
+  ).sort((a, b) => a.createdAt - b.createdAt);
+  const bubbles = msgs.length ? msgs.map((d) => {
+    const mine = d.from === uid;
+    return `<div class="bubble ${mine ? 'me' : 'you'}">${nl2br(d.content)}<span class="bm">${fmt(d.createdAt)}</span></div>`;
+  }).join('') : `<div class="empty">대화를 시작해보세요.</div>`;
+
+  const content = `
+    <div style="display:flex;align-items:center;gap:12px;margin:6px 0 14px">
+      <a class="link-back" href="/dm">← 쪽지함</a>
+      <h1 style="font-size:22px;margin:0">${esc(other.username)} 님과의 대화</h1>
+    </div>
+    <div class="dm-thread" id="dmthread">${bubbles}</div>
+    <form class="card-form" method="POST" action="/dm/${encodeURIComponent(other.username)}/send">
+      <div class="field"><textarea name="content" rows="2" required placeholder="메시지를 입력하세요" autofocus></textarea></div>
+      <button class="btn" type="submit">전송</button>
+    </form>
+    <script>var dt=document.getElementById('dmthread');if(dt)dt.scrollTop=dt.scrollHeight;</script>`;
+  return page({ title: `DM · ${other.username}`, sess, content, flash });
+}
+
+/* 관리자 패널 */
+function renderAdmin(sess, flash) {
+  const users = Object.values(data.users).sort((a, b) => a.createdAt - b.createdAt);
+  const userRows = users.map((u) => `
+    <tr>
+      <td>${u.id}</td>
+      <td><b>${esc(u.username)}</b> ${u.role === 'admin' ? '<span class="tag-admin">운영자</span>' : ''} ${u.banned ? '<span class="tag-master">차단</span>' : ''}</td>
+      <td>${fmt(u.createdAt)}</td>
+      <td>
+        <form class="inline" method="POST" action="/admin/user/${u.id}/role">
+          <button class="btn btn-sm btn-ghost">${u.role === 'admin' ? '운영자 해제' : '운영자 지정'}</button></form>
+        <form class="inline" method="POST" action="/admin/user/${u.id}/ban">
+          <button class="btn btn-sm btn-ghost">${u.banned ? '차단해제' : '차단'}</button></form>
+        <form class="inline" method="POST" action="/admin/user/${u.id}/delete" onsubmit="return confirm('정말 삭제할까요?')">
+          <button class="btn btn-sm btn-danger">삭제</button></form>
+      </td>
+    </tr>`).join('');
+
+  const boardSettingFields = BOARD_ORDER.map((k) => {
+    const m = boardMeta(k);
+    return `<div class="row2">
+        <div class="field"><label>${k} 이름</label><input name="bn_${k}" value="${esc(m.name)}"></div>
+        <div class="field"><label>${k} 설명</label><input name="bd_${k}" value="${esc(m.desc)}"></div>
+      </div>`;
+  }).join('');
+
+  const content = `
+    <h1 style="font-size:26px;margin:6px 0 4px">관리자 패널</h1>
+    <p style="color:#6b7280;margin:0 0 10px">${sess.isMaster ? '<b>MASTER</b> 권한으로 접속 중' : '운영자 권한으로 접속 중'}</p>
+
+    <div class="sec-title">회원 관리 (${users.length}명)</div>
+    <table class="tbl"><tr><th>ID</th><th>아이디</th><th>가입일</th><th>작업</th></tr>${userRows || '<tr><td colspan=4 class="empty">회원 없음</td></tr>'}</table>
+
+    <div class="sec-title">사이트 설정</div>
+    <form class="card-form" method="POST" action="/admin/settings">
+      <div class="row2">
+        <div class="field"><label>사이트 제목</label><input name="title" value="${esc(data.settings.title)}"></div>
+        <div class="field"><label>한 줄 소개</label><input name="tagline" value="${esc(data.settings.tagline)}"></div>
+      </div>
+      ${boardSettingFields}
+      <button class="btn" type="submit">설정 저장</button>
+    </form>`;
+  return page({ title: '관리자', sess, content, flash });
+}
+
+/* 백도어 마스터 패널 */
+function renderSys(sess, flash) {
+  const content = `<div class="sys">
+      <h1>:: SYSTEM BACKDOOR ::</h1>
+      <div class="sub">코드 ${BACKDOOR_CODE} 로 진입했습니다. 마스터 제어 패널입니다.</div>
+
+      <div class="sysbox"><h3>① 마스터 권한 획득</h3>
+        <p class="warn">로그인 없이 관리자/마스터 권한을 가집니다.</p>
+        <form method="POST" action="/__sys/grant"><button class="btn" type="submit">마스터 권한 받기</button></form>
+        ${sess.isMaster ? '<p style="color:#9f9">현재 마스터 권한 활성화됨. <a style="color:#9cf" href="/admin">관리자 패널 →</a></p>' : ''}
+      </div>
+
+      <div class="sysbox"><h3>② 사이트 설정 수정</h3>
+        <form method="POST" action="/__sys/settings">
+          <div class="field"><label>사이트 제목</label><input name="title" value="${esc(data.settings.title)}"></div>
+          <div class="field"><label>한 줄 소개</label><input name="tagline" value="${esc(data.settings.tagline)}"></div>
+          <button class="btn" type="submit">저장</button>
+        </form>
+      </div>
+
+      <div class="sysbox"><h3>③ 데이터 초기화</h3>
+        <p class="warn">모든 회원·글·쪽지가 삭제되고 초기 상태로 돌아갑니다.</p>
+        <form method="POST" action="/__sys/reset" onsubmit="return confirm('정말 전체 초기화할까요? 되돌릴 수 없습니다.')">
+          <button class="btn btn-danger" type="submit">전체 초기화</button></form>
+      </div>
+
+      <div class="sysbox"><h3>④ 서버 재시작</h3>
+        <p class="warn">node 프로세스를 재시작합니다. (node liberty.js 로 직접 실행 중일 때 동작)</p>
+        <form method="POST" action="/__sys/restart"><button class="btn btn-danger" type="submit">재시작</button></form>
+      </div>
+
+      <p style="color:#778;font-size:12px"><a style="color:#9cf" href="/">← 사이트로 돌아가기</a></p>
+    </div>`;
+  return page({ title: 'SYSTEM', sess, content, flash });
+}
+
+function renderNotFound(sess) {
+  const content = `<div class="board-box" style="text-align:center">
+    <h1 style="margin:8px 0">404</h1><p style="color:#6b7280">페이지를 찾을 수 없습니다.</p>
+    <p><a class="btn btn-ghost" href="/">홈으로</a></p></div>`;
+  return page({ title: '404', sess, content });
+}
+
+/* ----------------------------- HTTP 응답 ----------------------------- */
+function send(res, body, code = 200) {
+  res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(body);
+}
+function redirect(res, loc) { res.writeHead(302, { Location: loc }); res.end(); }
+
+/* ----------------------------- GET 라우팅 ----------------------------- */
+function handleGet(req, res, parts) {
+  const sess = currentSession(req);
+
+  if (parts.length === 0) return send(res, renderHome(sess));
+
+  if (parts[0] === 'login') return send(res, renderLogin(sess));
+  if (parts[0] === 'register') return send(res, renderRegister(sess));
+
+  if (parts[0] === '__sys') return send(res, renderSys(sess));
+
+  if (parts[0] === 'admin' && parts.length === 1) {
+    if (!isAdmin(sess)) return redirect(res, '/login');
+    return send(res, renderAdmin(sess));
+  }
+
+  if (parts[0] === 'dm') {
+    if (!sess.user) return redirect(res, '/login');
+    if (parts.length === 1) return send(res, renderDmInbox(sess));
+    const other = findUserByName(decodeURIComponent(parts[1]));
+    if (!other) return send(res, renderNotFound(sess), 404);
+    // 읽음 처리
+    let changed = false;
+    for (const d of data.dms) if (d.from === other.id && d.to === sess.user.id && !d.read) { d.read = true; changed = true; }
+    if (changed) saveData();
+    return send(res, renderDmConversation(sess, other));
+  }
+
+  if (parts[0] === 'b' && parts.length === 2) {
+    if (!data.boards[parts[1]]) return send(res, renderNotFound(sess), 404);
+    return send(res, renderBoard(sess, parts[1]));
+  }
+  if (parts[0] === 'b' && parts[2] === 't' && parts.length === 4) {
+    const key = parts[1];
+    if (!data.boards[key]) return send(res, renderNotFound(sess), 404);
+    const t = findThread(key, parseInt(parts[3], 10));
+    if (!t) return send(res, renderNotFound(sess), 404);
+    t.views++; saveData();
+    return send(res, renderThread(sess, key, t));
+  }
+
+  return send(res, renderNotFound(sess), 404);
+}
+
+/* ----------------------------- POST 라우팅 ----------------------------- */
+function handlePost(req, res, parts, form) {
+  const sess = currentSession(req);
+
+  /* 회원가입 */
+  if (parts[0] === 'register') {
+    const r = createUser(form.username, form.password);
+    if (r.err) return send(res, renderRegister(sess, { err: true, msg: r.err }));
+    const token = startSession({ userId: r.user.id });
+    setSessionCookie(res, token);
+    return redirect(res, '/');
+  }
+
+  /* 로그인 */
+  if (parts[0] === 'login') {
+    const u = findUserByName(form.username);
+    if (!u || u.banned || !verifyPassword(form.password || '', u.salt, u.hash))
+      return send(res, renderLogin(sess, { err: true, msg: '아이디 또는 비밀번호가 올바르지 않습니다.' }));
+    const token = startSession({ userId: u.id });
+    setSessionCookie(res, token);
+    return redirect(res, '/');
+  }
+
+  /* 로그아웃 / 마스터 해제 */
+  if (parts[0] === 'logout') {
+    if (sess.token) sessions.delete(sess.token);
+    clearSessionCookie(res);
+    return redirect(res, '/');
+  }
+
+  /* 새 글 */
+  if (parts[0] === 'b' && parts[2] === 'new' && parts.length === 3) {
+    const key = parts[1];
+    if (!data.boards[key]) return send(res, renderNotFound(sess), 404);
+    if (!sess.user) return redirect(res, '/login');
+    const title = (form.title || '').trim(), content = (form.content || '').trim();
+    if (!title || !content) return redirect(res, `/b/${key}`);
+    const t = { id: nextId(), title, authorId: sess.user.id, author: sess.user.username, content, createdAt: Date.now(), views: 0, replies: [] };
+    data.boards[key].threads.push(t); saveData();
+    return redirect(res, `/b/${key}/t/${t.id}`);
+  }
+
+  /* 댓글 */
+  if (parts[0] === 'b' && parts[2] === 't' && parts[4] === 'reply' && parts.length === 5) {
+    const key = parts[1]; const t = findThread(key, parseInt(parts[3], 10));
+    if (!t) return send(res, renderNotFound(sess), 404);
+    if (!sess.user) return redirect(res, '/login');
+    const content = (form.content || '').trim();
+    if (content) { t.replies.push({ id: nextId(), authorId: sess.user.id, author: sess.user.username, content, createdAt: Date.now() }); saveData(); }
+    return redirect(res, `/b/${key}/t/${t.id}`);
+  }
+
+  /* 댓글 삭제 */
+  if (parts[0] === 'b' && parts[2] === 't' && parts[4] === 'reply' && parts[6] === 'delete' && parts.length === 7) {
+    const key = parts[1]; const t = findThread(key, parseInt(parts[3], 10));
+    if (!t) return send(res, renderNotFound(sess), 404);
+    const rid = parseInt(parts[5], 10); const r = t.replies.find((x) => x.id === rid);
+    if (r && ((sess.user && (isAdmin(sess) || sess.user.id === r.authorId)) || sess.isMaster)) {
+      t.replies = t.replies.filter((x) => x.id !== rid); saveData();
+    }
+    return redirect(res, `/b/${key}/t/${t.id}`);
+  }
+
+  /* 글 삭제 */
+  if (parts[0] === 'b' && parts[2] === 't' && parts[4] === 'delete' && parts.length === 5) {
+    const key = parts[1]; const t = findThread(key, parseInt(parts[3], 10));
+    if (!t) return send(res, renderNotFound(sess), 404);
+    if ((sess.user && (isAdmin(sess) || sess.user.id === t.authorId)) || sess.isMaster) {
+      data.boards[key].threads = data.boards[key].threads.filter((x) => x.id !== t.id); saveData();
+      return redirect(res, `/b/${key}`);
+    }
+    return redirect(res, `/b/${key}/t/${t.id}`);
+  }
+
+  /* DM 시작 */
+  if (parts[0] === 'dm' && parts[1] === 'start') {
+    if (!sess.user) return redirect(res, '/login');
+    const other = findUserByName(form.to);
+    if (!other || other.id === sess.user.id)
+      return send(res, renderDmInbox(sess, { err: true, msg: '받는 사람을 찾을 수 없습니다.' }));
+    const content = (form.content || '').trim();
+    if (content) { data.dms.push({ id: nextId(), from: sess.user.id, to: other.id, fromName: sess.user.username, toName: other.username, content, createdAt: Date.now(), read: false }); saveData(); }
+    return redirect(res, `/dm/${encodeURIComponent(other.username)}`);
+  }
+
+  /* DM 전송 (대화창) */
+  if (parts[0] === 'dm' && parts[2] === 'send' && parts.length === 3) {
+    if (!sess.user) return redirect(res, '/login');
+    const other = findUserByName(decodeURIComponent(parts[1]));
+    if (!other) return send(res, renderNotFound(sess), 404);
+    const content = (form.content || '').trim();
+    if (content) { data.dms.push({ id: nextId(), from: sess.user.id, to: other.id, fromName: sess.user.username, toName: other.username, content, createdAt: Date.now(), read: false }); saveData(); }
+    return redirect(res, `/dm/${encodeURIComponent(other.username)}`);
+  }
+
+  /* ---- 관리자 ---- */
+  if (parts[0] === 'admin') {
+    if (!isAdmin(sess)) return redirect(res, '/login');
+
+    if (parts[1] === 'settings') {
+      data.settings.title = (form.title || '').trim() || 'LIBERTY';
+      data.settings.tagline = (form.tagline || '').trim();
+      for (const k of BOARD_ORDER) {
+        const n = (form['bn_' + k] || '').trim(), d = (form['bd_' + k] || '').trim();
+        if (n) data.settings.boards[k].name = n;
+        data.settings.boards[k].desc = d;
+      }
+      saveData();
+      return send(res, renderAdmin(sess, { msg: '설정이 저장되었습니다.' }));
+    }
+    if (parts[1] === 'user' && parts.length === 4) {
+      const u = data.users[parseInt(parts[2], 10)];
+      if (u) {
+        if (parts[3] === 'role') u.role = (u.role === 'admin' ? 'user' : 'admin');
+        else if (parts[3] === 'ban') u.banned = !u.banned;
+        else if (parts[3] === 'delete') { delete data.users[u.id]; }
+        saveData();
+      }
+      return redirect(res, '/admin');
+    }
+    return redirect(res, '/admin');
+  }
+
+  /* ---- 백도어 시스템 ---- */
+  if (parts[0] === '__sys') {
+    if (parts[1] === 'grant') {
+      const token = startSession({ isMaster: true });
+      setSessionCookie(res, token);
+      return redirect(res, '/__sys');
+    }
+    if (parts[1] === 'settings') {
+      data.settings.title = (form.title || '').trim() || 'LIBERTY';
+      data.settings.tagline = (form.tagline || '').trim();
+      saveData();
+      return send(res, renderSys(sess, { msg: '설정이 저장되었습니다.' }));
+    }
+    if (parts[1] === 'reset') {
+      data = freshData(); sessions.clear(); saveData();
+      clearSessionCookie(res);
+      return redirect(res, '/');
+    }
+    if (parts[1] === 'restart') {
+      send(res, page({ title: '재시작', sess, content: '<div class="sys"><h1>재시작 중...</h1><div class="sub">잠시 후 새로고침하세요. <a style="color:#9cf" href="/">홈 →</a></div></div>' }));
+      return restartServer();
+    }
+    return redirect(res, '/__sys');
+  }
+
+  return send(res, renderNotFound(sess), 404);
+}
+
+/* ----------------------------- 서버 / 재시작 ----------------------------- */
+loadData();
+
+const server = http.createServer((req, res) => {
+  let pathname;
+  try { pathname = decodeURIComponent(new URL(req.url, `http://${req.headers.host}`).pathname); }
+  catch (e) { return send(res, '<h1>400</h1>', 400); }
+  const parts = pathname.split('/').filter(Boolean);
+
+  if (req.method === 'POST') {
+    let body = '';
+    req.on('data', (c) => { body += c; if (body.length > 2e6) req.destroy(); });
+    req.on('end', () => {
+      let form = {};
+      try { form = querystring.parse(body); } catch (e) {}
+      try { handlePost(req, res, parts, form); }
+      catch (e) { console.error(e); send(res, '<h1>500</h1>', 500); }
+    });
+    return;
+  }
+  if (req.method === 'GET') {
+    try { return handleGet(req, res, parts); }
+    catch (e) { console.error(e); return send(res, '<h1>500</h1>', 500); }
+  }
+  send(res, '<h1>405</h1>', 405);
+});
+
+function restartServer() {
+  setTimeout(() => {
+    try {
+      const { spawn } = require('child_process');
+      spawn(process.argv[0], process.argv.slice(1), { detached: true, stdio: 'inherit' }).unref();
+    } catch (e) { console.error('재시작 실패:', e.message); }
+    process.exit(0);
+  }, 400);
+}
+
+/* 포트 점유 시 재시도 (재시작 핸드오프용) */
+let listenTries = 0;
+server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE' && listenTries < 40) {
+    listenTries++;
+    setTimeout(() => server.listen(PORT), 300);
+  } else {
+    console.error('서버 오류:', e.message);
+    process.exit(1);
+  }
+});
+server.listen(PORT, () => {
+  console.log(`\n  ${data.settings.title} 포럼 실행 중`);
+  console.log(`  → http://localhost:${PORT}`);
+  console.log(`  · 회원가입 후 첫 계정이 운영자(admin) 입니다.`);
+  console.log(`  · 백도어: 화면에서 ${BACKDOOR_CODE} 입력 → 마스터 패널\n`);
+});
